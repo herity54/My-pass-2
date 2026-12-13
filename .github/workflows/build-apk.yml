@@ -1,0 +1,176 @@
+# =====================================================================
+#  My Pass – Android APK build (arm64-v8a)            build file v4
+#  Save this file in your GitHub repository at:
+#      .github/workflows/build-apk.yml
+#  Put the code ZIP (e.g. My-Pass-v4.zip) in the repository ROOT.
+#  The project is read directly from inside the ZIP. If several ZIPs exist,
+#  the one with the highest version number in its name is used (v4 > v3 > v2).
+# =====================================================================
+name: Build My Pass APK (arm64)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to publish the APK as a GitHub Release
+
+concurrency:
+  group: mypass-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Android's aapt2 tool only exists for x86_64 Linux, so the build machine is x64;
+    # the APK itself is built for arm64-v8a.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read project from ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # All ZIPs in the repo (root + up to 2 sub-folders), ranked by the version in the file name
+          mapfile -t ZIPS < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -not -path './_src/*' | sed 's|^\./||')
+          if [ ${#ZIPS[@]} -eq 0 ]; then
+            echo "::error::No .zip file found. Upload My-Pass-vX.zip to the repository root."
+            exit 1
+          fi
+
+          echo "ZIP files found:"
+          RANKED=""
+          for z in "${ZIPS[@]}"; do
+            v=$(basename "$z" | grep -oE '[vV][0-9]+(\.[0-9]+)*' | tail -n 1 | tr -d 'vV' || true)
+            [ -z "$v" ] && v=0
+            echo "  - $z  (version $v)"
+            RANKED+="${v}"$'\t'"${z}"$'\n'
+          done
+          ZIP_FILE=$(printf '%s' "$RANKED" | sort -t $'\t' -k1,1V | tail -n 1 | cut -f2-)
+          APP_VERSION=$(printf '%s' "$RANKED" | sort -t $'\t' -k1,1V | tail -n 1 | cut -f1)
+          if [ "$APP_VERSION" = "0" ]; then APP_VERSION=1; fi
+          echo ">>> Using ZIP: $ZIP_FILE  (app version $APP_VERSION)"
+
+          rm -rf _src && mkdir -p _src
+          unzip -q -o "$ZIP_FILE" -d _src
+
+          # Locate the Gradle project inside the ZIP
+          SETTINGS=$(find _src -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle(.kts) not found inside $ZIP_FILE"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS")
+          if [ ! -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" ]; then
+            echo "::error::app/src/main/AndroidManifest.xml missing in $PROJECT_DIR"
+            exit 1
+          fi
+
+          # Safety net: if this ZIP has R8/minify enabled, add the rules R8 needs
+          # (Tink/security-crypto annotations) so ':app:minifyReleaseWithR8' cannot fail.
+          RULES="$PROJECT_DIR/app/proguard-rules.pro"
+          {
+            echo ""
+            echo "# --- added by build workflow ---"
+            echo "-dontwarn com.google.errorprone.annotations.**"
+            echo "-dontwarn javax.annotation.**"
+            echo "-dontwarn com.google.j2objc.annotations.**"
+            echo "-dontwarn org.checkerframework.**"
+            echo "-keepclassmembers class * extends com.google.crypto.tink.shaded.protobuf.GeneratedMessageLite { <fields>; }"
+            echo "-ignorewarnings"
+          } >> "$RULES"
+
+          echo "Release build settings in this ZIP:"
+          grep -nE 'isMinifyEnabled|applicationId|versionName' "$PROJECT_DIR/app/build.gradle.kts" || true
+
+          VERSION_NAME="${APP_VERSION}.0.${{ github.run_number }}"
+          echo "PROJECT_DIR=$PROJECT_DIR"   >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION"   >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "ZIP_FILE=$ZIP_FILE"         >> "$GITHUB_ENV"
+          echo "Project dir: $PROJECT_DIR | version: $VERSION_NAME"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Signing key (optional GitHub secrets override the key inside the ZIP)
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.MYPASS_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KS_B64:-}" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/mypass-release.keystore"
+            echo "MYPASS_KEYSTORE_FILE=$RUNNER_TEMP/mypass-release.keystore" >> "$GITHUB_ENV"
+            echo "Using signing key from GitHub secrets"
+          else
+            echo "Using signing key bundled in the ZIP (keystore/mypass-release.p12)"
+          fi
+
+      - name: Build release APK (arm64-v8a)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          MYPASS_KEYSTORE_PASSWORD: ${{ secrets.MYPASS_KEYSTORE_PASSWORD }}
+          MYPASS_KEY_ALIAS: ${{ secrets.MYPASS_KEY_ALIAS }}
+          MYPASS_KEY_PASSWORD: ${{ secrets.MYPASS_KEY_PASSWORD }}
+          MYPASS_KEYSTORE_TYPE: ${{ secrets.MYPASS_KEYSTORE_TYPE }}
+        run: >
+          gradle assembleRelease
+          -PBUILD_NUM=${{ github.run_number }}
+          -PAPP_VERSION=${{ env.APP_VERSION }}
+          --no-daemon --stacktrace
+
+      - name: Show the real error (only when the build fails)
+        if: failure()
+        shell: bash
+        run: |
+          echo ">>> ZIP used: ${ZIP_FILE:-unknown}"
+          if [ -n "${PROJECT_DIR:-}" ]; then
+            for f in $(find "$PROJECT_DIR" -name missing_rules.txt 2>/dev/null); do
+              echo "===== $f ====="; cat "$f"
+            done
+          fi
+
+      - name: Collect APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/release" -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then echo "::error::APK not found"; exit 1; fi
+          mkdir -p dist
+          OUT="dist/My-Pass-v${VERSION_NAME}-arm64.apk"
+          cp "$APK" "$OUT"
+          echo "APK_PATH=$OUT" >> "$GITHUB_ENV"
+          echo "Native libraries inside APK (arm64-v8a only, or none):"
+          unzip -l "$OUT" | grep -E ' lib/' || echo "  (none – pure Kotlin app, runs on arm64)"
+          ls -la dist
+
+      - name: Upload APK (Actions artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: My-Pass-v${{ env.VERSION_NAME }}-arm64
+          path: ${{ env.APK_PATH }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION_NAME }}
+          name: My Pass v${{ env.VERSION_NAME }} (arm64)
+          body: |
+            Built from `${{ env.ZIP_FILE }}` – build #${{ github.run_number }}
+            Version: ${{ env.VERSION_NAME }} | ABI: arm64-v8a
+          files: ${{ env.APK_PATH }}
